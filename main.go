@@ -11,6 +11,7 @@ import (
 
 	"github.com/fatih/color"
 	"github.com/feeniks01/ccam/internal/account"
+	"github.com/feeniks01/ccam/internal/runner"
 	"github.com/spf13/cobra"
 )
 
@@ -56,6 +57,7 @@ func init() {
 	rootCmd.AddCommand(renameCmd)
 	rootCmd.AddCommand(statusCmd)
 	rootCmd.AddCommand(completionCmd)
+	rootCmd.AddCommand(switchCmd)
 }
 
 // ============================================================================
@@ -303,31 +305,72 @@ var runCmd = &cobra.Command{
 If no account is specified, uses the default account or
 directory mapping if configured.
 
+Use --auto-switch to enable automatic account switching when rate limits are hit.
+Use 'ccam switch' in another terminal to manually trigger a switch.
+
 All additional arguments are passed to Claude Code.`,
 	DisableFlagParsing: true,
 	Run: func(cmd *cobra.Command, args []string) {
+		// Handle --help ourselves since DisableFlagParsing is true
+		for _, arg := range args {
+			if arg == "--help" || arg == "-h" {
+				fmt.Println(`Run Claude Code with a specific account
+
+Usage:
+  ccam run [flags] [-- claude args...]
+
+Flags:
+  -a, --account string   Account to use (alias or ID)
+  -s, --auto-switch      Enable automatic account switching on rate limit
+  -h, --help             Help for run
+
+Environment Variables:
+  CCAM_ACCOUNT           Override account selection
+  CCAM_AUTO_SWITCH=1     Enable auto-switch mode
+
+Examples:
+  ccam run                          # Use default account
+  ccam run --account work           # Use specific account
+  ccam run --auto-switch            # Enable auto-switching between accounts
+  ccam run -a work -s               # Both: specific account + auto-switch
+  ccam run -- --model sonnet        # Pass flags to Claude Code`)
+				return
+			}
+		}
+
 		// Parse our own flags from args
 		var accountFlag string
+		var autoSwitch bool
 		var claudeArgs []string
 
 		for i := 0; i < len(args); i++ {
-			if args[i] == "--account" || args[i] == "-a" {
+			arg := args[i]
+			if arg == "--account" || arg == "-a" {
 				if i+1 < len(args) {
 					accountFlag = args[i+1]
 					i++ // Skip the value
 				}
-			} else if strings.HasPrefix(args[i], "--account=") {
-				accountFlag = strings.TrimPrefix(args[i], "--account=")
-			} else if strings.HasPrefix(args[i], "-a=") {
-				accountFlag = strings.TrimPrefix(args[i], "-a=")
+			} else if strings.HasPrefix(arg, "--account=") {
+				accountFlag = strings.TrimPrefix(arg, "--account=")
+			} else if strings.HasPrefix(arg, "-a=") {
+				accountFlag = strings.TrimPrefix(arg, "-a=")
+			} else if arg == "--auto-switch" || arg == "-s" {
+				autoSwitch = true
+			} else if arg == "--" {
+				// Everything after -- goes to Claude
+				claudeArgs = append(claudeArgs, args[i+1:]...)
+				break
 			} else {
-				claudeArgs = append(claudeArgs, args[i])
+				claudeArgs = append(claudeArgs, arg)
 			}
 		}
 
-		// Check environment variable
+		// Check environment variables
 		if accountFlag == "" {
 			accountFlag = os.Getenv("CCAM_ACCOUNT")
+		}
+		if os.Getenv("CCAM_AUTO_SWITCH") == "1" {
+			autoSwitch = true
 		}
 
 		mgr, err := account.NewManager()
@@ -357,21 +400,53 @@ All additional arguments are passed to Claude Code.`,
 		fmt.Printf("Starting Claude Code... ")
 		dimStyle.Printf("(via %s)\n", reason)
 
-		// Find claude executable
-		claudePath, err := exec.LookPath("claude")
-		if err != nil {
-			errorStyle.Println("Error: 'claude' command not found in PATH")
-			os.Exit(1)
-		}
+		if autoSwitch {
+			// Get all accounts for rotation
+			accounts, err := mgr.ListAccounts()
+			if err != nil {
+				errorStyle.Printf("Error: %v\n", err)
+				os.Exit(1)
+			}
 
-		// Set up environment with the account's config directory
-		env := os.Environ()
-		env = append(env, fmt.Sprintf("CLAUDE_CONFIG_DIR=%s", acc.ConfigPath))
+			if len(accounts) < 2 {
+				warnStyle.Println("Warning: Auto-switch enabled but only one account configured.")
+				dimStyle.Println("Add more accounts with 'ccam add --alias <name>' for auto-switching to work.")
+			}
 
-		// Execute claude, replacing this process
-		if err := syscall.Exec(claudePath, append([]string{"claude"}, claudeArgs...), env); err != nil {
-			errorStyle.Printf("Error executing claude: %v\n", err)
-			os.Exit(1)
+			dimStyle.Println("Auto-switch enabled. Use 'ccam switch' to manually trigger.")
+			fmt.Println()
+
+			// Use the runner for auto-switch mode
+			r, err := runner.NewRunner(mgr, accounts, acc, currentDir, claudeArgs)
+			if err != nil {
+				errorStyle.Printf("Error: %v\n", err)
+				os.Exit(1)
+			}
+
+			if err := r.Run(); err != nil {
+				// Don't print error for normal exit
+				if err.Error() != "exit status 0" && err.Error() != "signal: interrupt" {
+					errorStyle.Printf("Error: %v\n", err)
+					os.Exit(1)
+				}
+			}
+		} else {
+			// Simple mode: exec into claude directly
+			claudePath, err := exec.LookPath("claude")
+			if err != nil {
+				errorStyle.Println("Error: 'claude' command not found in PATH")
+				os.Exit(1)
+			}
+
+			// Set up environment with the account's config directory
+			env := os.Environ()
+			env = append(env, fmt.Sprintf("CLAUDE_CONFIG_DIR=%s", acc.ConfigPath))
+
+			// Execute claude, replacing this process
+			if err := syscall.Exec(claudePath, append([]string{"claude"}, claudeArgs...), env); err != nil {
+				errorStyle.Printf("Error executing claude: %v\n", err)
+				os.Exit(1)
+			}
 		}
 	},
 }
@@ -727,5 +802,37 @@ PowerShell:
 		case "powershell":
 			rootCmd.GenPowerShellCompletionWithDesc(os.Stdout)
 		}
+	},
+}
+
+// ============================================================================
+// SWITCH COMMAND
+// ============================================================================
+
+var switchCmd = &cobra.Command{
+	Use:   "switch",
+	Short: "Trigger account switch in running session",
+	Long: `Manually trigger an account switch in a running 'ccam run --auto-switch' session.
+
+Run this command in a separate terminal while Claude Code is running
+with auto-switch enabled. The running session will:
+1. Gracefully exit current Claude Code
+2. Transfer the session to the next account
+3. Resume with the new account
+
+Example:
+  # Terminal 1
+  ccam run --auto-switch
+
+  # Terminal 2 (when you want to switch)
+  ccam switch`,
+	Run: func(cmd *cobra.Command, args []string) {
+		if err := runner.TriggerSwitch(); err != nil {
+			errorStyle.Printf("Error: %v\n", err)
+			os.Exit(1)
+		}
+
+		successStyle.Println("Switch triggered!")
+		dimStyle.Println("The running session will switch to the next account.")
 	},
 }

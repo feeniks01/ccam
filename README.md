@@ -47,6 +47,29 @@ ccam default work
 ccam run
 ```
 
+## Auto-Switch on Rate Limit
+
+When you hit usage limits on one account, automatically switch to another:
+
+```bash
+# Enable auto-switch mode
+ccam run --auto-switch
+
+# When rate limit is detected, ccam will:
+# 1. Save your current session
+# 2. Switch to the next account
+# 3. Resume the session automatically
+
+# Manual switch (run in another terminal)
+ccam switch
+```
+
+**How it works:**
+- Monitors Claude Code output for rate limit patterns
+- Transfers your session to the next account
+- Resumes with `--resume` to preserve context
+- Brief interruption (~2 seconds) but conversation continues
+
 ## Commands
 
 | Command | Description |
@@ -55,6 +78,8 @@ ccam run
 | `ccam list` | List all accounts |
 | `ccam remove <account>` | Remove an account |
 | `ccam run [--account <name>]` | Run Claude Code with account |
+| `ccam run --auto-switch` | Run with automatic account switching |
+| `ccam switch` | Manually trigger account switch |
 | `ccam default <account>` | Set default account |
 | `ccam which` | Show which account would be used |
 | `ccam status [account]` | Show detailed account status |
@@ -87,6 +112,7 @@ ccam run  # Automatically uses 'personal' account
 | Variable | Description |
 |----------|-------------|
 | `CCAM_ACCOUNT` | Override account selection |
+| `CCAM_AUTO_SWITCH=1` | Enable auto-switch mode |
 | `CCAM_CONFIG_DIR` | Custom config directory (default: `~/.claude-accounts`) |
 
 ## Shell Completions
@@ -111,6 +137,18 @@ ccam completion fish | source
 3. Launches Claude Code with the isolated environment
 
 Each account's data is stored in `~/.claude-accounts/accounts/<id>/.claude/`.
+
+### Auto-Switch Architecture
+
+When running with `--auto-switch`:
+
+1. Claude Code runs as a subprocess (not exec)
+2. Output is monitored for rate limit patterns
+3. On detection (or manual `ccam switch`):
+   - Current process receives SIGINT
+   - Session file is copied to next account's config
+   - New Claude Code starts with `--resume <session-id>`
+4. Context is preserved across the switch
 
 ## Configuration
 
